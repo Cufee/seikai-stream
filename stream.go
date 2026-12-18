@@ -57,6 +57,11 @@ type Session struct {
 	cancel context.CancelFunc
 	active sync.RWMutex
 	once   sync.Once
+
+	playMu    sync.Mutex
+	serial    uint64
+	next      int64
+	stopAhead context.CancelFunc
 }
 
 // Open resolves metadata without requesting media. ctx limits resolution only.
@@ -141,6 +146,10 @@ func (s *Session) File() File { return s.info }
 // Buffered returns consecutive complete bytes starting at a file offset.
 // It counts neither holes nor bytes belonging to adjacent batch files.
 func (s *Session) Buffered(offset int64) int64 {
+	return s.buffered(offset, s.info.Length)
+}
+
+func (s *Session) buffered(offset, limit int64) int64 {
 	s.active.RLock()
 	defer s.active.RUnlock()
 	if offset < 0 || offset >= s.info.Length || s.ctx.Err() != nil {
@@ -149,12 +158,74 @@ func (s *Session) Buffered(offset int64) int64 {
 	t := s.file.Torrent()
 	size := t.Info().PieceLength
 	start := s.file.Offset() + offset
-	end := s.file.Offset() + s.info.Length
+	end := start + min(limit, s.info.Length-offset)
 	pos := start
 	for pos < end && t.Piece(int(pos/size)).State().Complete {
 		pos += min(size-pos%size, end-pos)
 	}
 	return pos - start
+}
+
+// Only the latest successful range may schedule speculative reads. An older
+// in-flight GET can still finish normally after a seek, without moving it back.
+func (s *Session) beginRange(lease context.Context, deadline time.Time, start, length int64) func() {
+	s.playMu.Lock()
+	defer s.playMu.Unlock()
+	if s.stopAhead != nil {
+		s.stopAhead()
+		s.stopAhead = nil
+	}
+	s.serial++
+	id := s.serial
+	sequential := start != 0 && start == s.next
+	s.next = 0
+	end := start + length
+	if length < 64<<10 || end == s.info.Length {
+		return nil
+	}
+	return func() {
+		s.playMu.Lock()
+		defer s.playMu.Unlock()
+		if id != s.serial || s.ctx.Err() != nil || lease.Err() != nil {
+			return
+		}
+		s.next = end
+		if !sequential {
+			return
+		}
+		if idle := time.Now().Add(5 * time.Second); deadline.IsZero() || idle.Before(deadline) {
+			deadline = idle
+		}
+		ctx, cancel := context.WithDeadline(lease, deadline)
+		s.stopAhead = cancel
+		go func() {
+			defer cancel()
+			s.readAhead(ctx, end)
+		}()
+	}
+}
+
+func (s *Session) readAhead(ctx context.Context, end int64) {
+	// During a burst the player already supplies the next range.
+	select {
+	case <-s.ctx.Done():
+		return
+	case <-ctx.Done():
+		return
+	case <-time.After(150 * time.Millisecond):
+	}
+	// Round down in torrent coordinates. Stop a byte short of the boundary:
+	// the reader keeps its current piece wanted even at zero readahead.
+	limit := end + min(8<<20, s.info.Length-end)
+	piece := s.file.Torrent().Info().PieceLength
+	n := limit - (s.file.Offset()+limit)%piece - end - 1
+	if n <= 0 {
+		return
+	}
+	skip := s.buffered(end, n)
+	if skip < n && ctx.Err() == nil {
+		_ = s.read(ctx, end+skip, n-skip, nil)
+	}
 }
 
 // Warm fetches header, container index and optional resume windows concurrently.

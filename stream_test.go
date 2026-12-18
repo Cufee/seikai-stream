@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -141,6 +142,89 @@ func TestCancelOnlyAbandonedDemand(t *testing.T) {
 	if <-b != 503 || len(c.Torrents()) != 0 || request(t.Context(), s, "HEAD", "").Code != 503 {
 		t.Fatal("close leaked demand")
 	}
+}
+
+type pausedResponse struct {
+	*httptest.ResponseRecorder
+	pause func()
+}
+
+func (w pausedResponse) Write(p []byte) (int, error) {
+	w.pause()
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestPlaybackReadAheadFollowsLatestAuthorizedRange(t *testing.T) {
+	dir, src, _ := batch(t)
+	c := peers.Client(t, t.TempDir(), false, true, 0)
+	s, err := stream.New(c, 0).Open(t.Context(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	tor := c.Torrents()[0]
+	// With the seed gone, each speculative read stays observable at the first
+	// hole. The nonaligned batch prefix makes these pieces 3 and 11.
+	t.Run("seed two positions", func(t *testing.T) {
+		addr := peers.Seed(t, dir, src.Spec, 0)
+		tor.AddPeers([]torrent.PeerInfo{{Addr: torrent.StringAddr(addr), Trusted: true}})
+		if err := s.Warm(t.Context(), 512<<10); err != nil {
+			t.Fatal(err)
+		}
+	})
+	lease, revoke := context.WithCancel(t.Context())
+	defer revoke()
+	get := func(ctx context.Context, w http.ResponseWriter, start int) {
+		ctx, finish := context.WithCancel(ctx)
+		defer finish() // net/http cancels even successful requests on return.
+		r := httptest.NewRequestWithContext(ctx, "GET", "/media", nil)
+		r.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+(64<<10)-1))
+		s.ServePlayback(lease, w, r)
+	}
+	wait := func(piece int, want torrent.PiecePriority) {
+		t.Helper()
+		until := time.Now().Add(2 * time.Second)
+		for tor.Piece(piece).State().Priority != want {
+			if time.Now().After(until) {
+				t.Fatalf("piece %d: got %v, want %v", piece, tor.Piece(piece).State(), want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	get(t.Context(), httptest.NewRecorder(), 0)
+	started, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	w := pausedResponse{httptest.NewRecorder(), sync.OnceFunc(func() { close(started); <-resume })}
+	go func() {
+		defer close(done)
+		get(t.Context(), w, 64<<10)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second response did not reach writer")
+	}
+	get(t.Context(), httptest.NewRecorder(), 512<<10)
+	unblock()
+	<-done
+	get(t.Context(), httptest.NewRecorder(), 576<<10)
+	wait(11, torrent.PiecePriorityNow)
+	if tor.Piece(3).State().Priority != torrent.PiecePriorityNone {
+		t.Fatal("superseded response rearmed old position")
+	}
+	get(t.Context(), httptest.NewRecorder(), 0)
+	wait(11, torrent.PiecePriorityNone)
+	ctx, expire := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer expire()
+	get(ctx, httptest.NewRecorder(), 64<<10)
+	wait(3, torrent.PiecePriorityNow)
+	wait(3, torrent.PiecePriorityNone)
+	get(t.Context(), httptest.NewRecorder(), 0)
+	get(t.Context(), httptest.NewRecorder(), 64<<10)
+	wait(3, torrent.PiecePriorityNow)
+	revoke()
+	wait(3, torrent.PiecePriorityNone)
 }
 
 func TestIdleTimeoutBeforeAndAfterHeaders(t *testing.T) {

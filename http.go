@@ -15,6 +15,19 @@ import (
 // Wrappers around network writers must support ResponseController write
 // deadlines (or Unwrap) and propagate http.ErrAbortHandler.
 func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.serve(nil, w, r)
+}
+
+// ServePlayback is like ServeHTTP, but uses gaps between consecutive GETs
+// to fetch up to 8 MiB more for active playback. The caller must authorize
+// each request and cancel its context on revoke. Pass the longer-lived lease
+// context to bound work after a successful response; the request deadline
+// also applies, but normal HTTP completion does not revoke the lease.
+func (s *Session) ServePlayback(lease context.Context, w http.ResponseWriter, r *http.Request) {
+	s.serve(lease, w, r)
+}
+
+func (s *Session) serve(lease context.Context, w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -30,7 +43,7 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if s.ctx.Err() != nil {
+	if s.ctx.Err() != nil || (lease != nil && lease.Err() != nil) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -52,8 +65,16 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		out.partial = true
 	}
+	var complete func()
+	if lease != nil {
+		deadline, _ := r.Context().Deadline()
+		complete = s.beginRange(lease, deadline, out.start, out.length)
+	}
 	err := s.read(r.Context(), out.start, out.length, out.write)
 	if err == nil {
+		if complete != nil && r.Context().Err() == nil {
+			complete()
+		}
 		return
 	}
 	if out.sent {

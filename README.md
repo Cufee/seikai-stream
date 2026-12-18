@@ -49,6 +49,12 @@ Mount the returned session behind authorization. Keep it alive across requests, 
 
 `session.File()` identifies the representation by infohash, index, length and media type. If you reopen it, compare the whole descriptor before reusing the URL. MIME type comes from the extension. Warming a file cannot guarantee codec support or that the index fits in the requested windows.
 
+## Read ahead between requests
+
+`session.ServeHTTP(w, r)` stops downloading for that request when it finishes. For an active player that fetches a series of small ranges, use `session.ServePlayback(lease, w, r)` instead. Authorize each GET first. Cancel both the request and the longer-lived `lease` context on revocation. Put the access deadline on the request. Use one session per playback, and keep ordinary probes and preloads on the default path.
+
+After two adjacent successful ranges of at least 64 KiB each, a 150 ms gap lets the session fetch up to 8 MiB beyond the response, rounded down to a piece boundary. A new playback GET cancels this work without interrupting other responses. The window stops at the earliest of the request deadline, lease cancellation, session close or five seconds after the response. A canceled or failed GET cannot start a new window. This fills the torrent cache only. The player still controls its own playback buffer.
+
 ## HTTP and network boundaries
 
 - `HEAD` returns metadata. `GET` supports full responses and single closed, open-ended or suffix byte ranges. Invalid or multiple ranges return 416. Requests with bodies are rejected. Handle conditional requests and validators outside the session, and disable transformations such as compression.
