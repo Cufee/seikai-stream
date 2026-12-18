@@ -1,87 +1,204 @@
 # Seikai Stream
 
-Serve a file from a torrent as a seekable Go `http.Handler`. A player can read the container index, start playback and jump to a different position without downloading the whole file. Each HTTP request gets its own reader, so canceling a seek leaves other reads alone.
+Seekable BitTorrent reads for audio and video players. A swarm shares peers and a bounded memory cache across independent byte ranges. Cancel a range on seek and reuse the swarm for the next read. The native core verifies data before returning it to the caller.
 
-The library serves verified bytes as-is. Your application chooses the file, controls access and decides how long to keep it open. No server, transcoder or account system is included.
+| Platform | Package | Entry point |
+| --- | --- | --- |
+| Go | [Go module](#go) | `stream.NewNativeSession` or `stream.New` |
+| Rust | [Cargo dependency](#rust) | `seikai_stream::Swarm` |
+| C and C++ | [Static library and headers](#c-and-c) | `sk_open` |
+| iOS, macOS, tvOS | [Swift Package Manager](#apple) | `SeikaiSwarm`, `SeikaiAVAsset` |
+| Android | [AAR](#android) | `Swarm`, `SwarmDataSource.Factory` |
 
-## Install
+[Download v0.2.0](https://github.com/Cufee/seikai-stream/releases/tag/v0.2.0) and verify downloaded files against `SHA256SUMS`. The native packages contain the Rust core. The Go module also supports a Go-only build.
 
-Use Go 1.26 or later. Run both commands in your application's module. Go ignores `replace` directives in dependencies, so **set the torrent fork in your own `go.mod` first**. This replacement affects every use of `github.com/anacrolix/torrent` in your build.
+## Go
+
+Use Go 1.26.12 or later. Choose one backend for the application.
+
+### Native backend
+
+The release includes static libraries for Linux with glibc and macOS, each for `amd64` and `arm64`. Install the library for the target operating system and architecture. The following commands build for the local machine with cgo and a C compiler.
 
 ```sh
-go mod edit -replace=github.com/anacrolix/torrent=github.com/5rahim/torrent@v0.1.6
-go get github.com/Cufee/seikai-stream@v0.1.0
+go get github.com/Cufee/seikai-stream@v0.2.0
+archive="seikai-stream-0.2.0-$(go env GOOS)-$(go env GOARCH).tar.gz"
+mkdir -p .seikai
+tar -xzf "$archive" -C .seikai
+export CGO_ENABLED=1 CGO_LDFLAGS="-L$PWD/.seikai/lib"
+go build -tags=seikai_native,seikai_external ./...
 ```
 
-## Keep one session open across seeks
+`seikai_native` selects the native API. `seikai_external` uses an installed archive. To build the library's own tests in a source checkout, run `make -C native go` and use `-tags=seikai_native` alone. To link that build from a separate application, use both tags and point `CGO_LDFLAGS` at the checkout's `native/target/go/$(go env GOOS)_$(go env GOARCH)` directory with `-L`.
 
-Give `stream.New` an empty `*torrent.Client` that no other code uses to add or drop torrents. Enable `CancelUnwantedRequests` and isolate files by infohash with `cfg.DefaultStorage = storage.NewFileByInfoHash(dir)`. Use a private directory with a single writer. The [local peer fixture](testdata/peers/peers.go) shows a loopback-only setup.
+The following example opens a trusted torrent with one approved peer. The callback keeps the HTTP handler alive across requests. File indexes are zero-based.
 
 ```go
 package playback
 
 import (
     "context"
+    "net/http"
+    "net/netip"
     "time"
 
-    stream "github.com/Cufee/seikai-stream"
-    "github.com/anacrolix/torrent"
+    "github.com/Cufee/seikai-stream"
+    "github.com/Cufee/seikai-stream/native"
 )
 
-// Create the engine once with stream.New(client, 15*time.Second).
-func prepare(ctx context.Context, engine *stream.Engine, spec *torrent.TorrentSpec, index int) (*stream.Session, error) {
-    ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-    defer cancel()
-    return engine.Prepare(ctx, []stream.Source{{Spec: spec, Index: index}})
+func Play(ctx context.Context, torrent []byte, index int, peer netip.AddrPort,
+    serve func(http.Handler) error) error {
+    swarm, err := native.OpenTorrent(torrent, native.Config{Policy: native.Direct})
+    if err != nil {
+        return err
+    }
+    defer swarm.Close()
+    if err := swarm.AddPeer(peer); err != nil {
+        return err
+    }
+    session, err := stream.NewNativeSession(ctx, swarm, index, 15*time.Second)
+    if err != nil {
+        return err
+    }
+    defer session.Close()
+    return serve(session)
 }
 ```
 
-Pass a trusted spec with a v1 infohash and a zero-based `Torrent.Files()` index. Leave `DeferStorageOpen` and `DisallowDataDownload` false. The engine relies on the client opening storage automatically. Pure v2 torrents and padded multi-file hybrids are unsupported. The pinned fork can time out on later files in a padded hybrid even when the data is available.
+`NewNativeSession` waits for metadata. Media requests start on read or warmup. To open by hash, call `native.OpenHash` with a 20-byte v1 hash and optional cached info bytes. Peer discovery and `swarm.ProvideMetadata` can run concurrently with the wait. [Runnable metadata example](native_session_example_test.go).
 
-Mount the returned session behind authorization. Keep it alive across requests, then call `session.Close()` when playback expires. Closing the last session drops the torrent but may leave files on disk. Drain opens and close all sessions before closing the client, then close your custom store.
+### Go backend
 
-| Call | What it waits for |
+```sh
+go get github.com/Cufee/seikai-stream@v0.2.0
+```
+
+With default build tags, pass an empty [anacrolix/torrent](https://github.com/anacrolix/torrent) client to `stream.New(client, idleTimeout)`. Give the client an exclusive directory and use `storage.NewFileByInfoHash`. Only the engine should add or drop torrents on this client.
+
+Call `engine.Open(ctx, stream.Source{Spec: spec, Index: index})` with a trusted v1 torrent spec. Keep storage opening and data download enabled. Use the native backend for padded multi-file hybrids. Closing the last session drops the torrent. Files can remain on disk. Close the client after all sessions and pending opens have finished.
+
+### HTTP playback
+
+Authorize every request before passing it to a session. Serve one immutable file per URL. The caller handles validators, conditional requests, caching policy and write deadlines. Middleware must preserve `http.ResponseController` support and propagate `http.ErrAbortHandler`.
+
+| Operation | Behavior |
 | --- | --- |
-| `engine.Open(ctx, src)` | Metadata only. It requests no media from peers. |
-| `session.Warm(ctx, resumeByte)` | Up to 128 KiB at the start and resume position, plus the last 64 KiB, rounded out to verified pieces. Use zero for a fresh start. Playback can begin while this runs. |
-| `engine.Prepare(ctx, ranked)` | The first successful open and warm among one to three sources. Starts the next after three seconds or when all earlier attempts fail. Cancels and joins the rest. |
-| `session.Buffered(offset)` | No network wait. Returns contiguous verified bytes up to the next hole or file end. It cannot tell you how many seconds will decode. |
+| `session.ServeHTTP(w, r)` | Serves GET and metadata-only HEAD. Accepts one byte range per GET. |
+| `session.ServePlayback(lease, w, r)` | Reads ahead up to 8 MiB between sequential requests. Cancel the longer-lived lease and active requests when access ends. |
+| `session.Warm(ctx, offset)` | Fetches the start, resume position and tail concurrently. Playback can start while warming. |
+| `session.Buffered(offset)` | Returns the contiguous verified byte count starting at the offset. |
+| `session.Close()` | Cancels the session's reads and releases its resources. A borrowed native swarm stays open. |
 
-`session.File()` identifies the representation by infohash, index, length and media type. If you reopen it, compare the whole descriptor before reusing the URL. MIME type comes from the extension. Warming a file cannot guarantee codec support or that the index fits in the requested windows.
+`stream.PrepareNative` and `engine.Prepare` accept one to three ranked sources and return the first session to finish warmup. Set an overall deadline on the context.
 
-## Read ahead between requests
+## Rust
 
-`session.ServeHTTP(w, r)` stops downloading for that request when it finishes. For an active player that fetches a series of small ranges, use `session.ServePlayback(lease, w, r)` instead. Authorize each GET first. Cancel both the request and the longer-lived `lease` context on revocation. Put the access deadline on the request. Use one session per playback, and keep ordinary probes and preloads on the default path.
+```toml
+[dependencies]
+seikai-stream = { git = "https://github.com/Cufee/seikai-stream", tag = "v0.2.0" }
+```
 
-After two adjacent successful ranges of at least 64 KiB each, a 150 ms gap lets the session fetch up to 8 MiB beyond the response, rounded down to a piece boundary. A new playback GET cancels this work without interrupting other responses. The window stops at the earliest of the request deadline, lease cancellation, session close or five seconds after the response. A canceled or failed GET cannot start a new window. This fills the torrent cache only. The player still controls its own playback buffer.
+```rust
+use seikai_stream::{Policy, Priority, Swarm};
+use std::{io, net::SocketAddr, time::Duration};
 
-## HTTP and network boundaries
+fn read_header(torrent: &[u8], peer: SocketAddr, file: usize, dst: &mut [u8]) -> io::Result<usize> {
+    let swarm = Swarm::open(torrent, None, 0, Policy::Direct)?;
+    swarm.add_peer(peer)?;
+    let range = swarm.request(file, 0, dst.len() as u64, Priority::Play)?;
+    range.read(dst, Duration::from_secs(15))
+}
+```
 
-- `HEAD` returns metadata. `GET` supports full responses and single closed, open-ended or suffix byte ranges. Invalid or multiple ranges return 416. Requests with bodies are rejected. Handle conditional requests and validators outside the session, and disable transformations such as compression.
-- Set a total deadline on preparation. The read timeout (default 15 seconds) resets on progress. Before headers, a timeout returns 504 and other read failures return 503. After headers, let `http.ErrAbortHandler` propagate so the player can detect a truncated transfer. HTTP middleware must preserve `http.ResponseController` deadlines, for example via `Unwrap`. Configure write timeouts, including `HTTP2.WriteByteTimeout` for HTTP/2.
-- Only stream media you have permission to share. Restrict discovery and outbound connections. Do not pass user-supplied trackers, web seeds, peer addresses, DHT nodes or source URLs through unchecked. A client can merge connection hints for the same hash. Keep trust domains separate and bound disk usage, peer counts and concurrent requests. Cancellation cannot interrupt synchronous disk operations.
+The requested interval must fit the file. A read can return fewer bytes than requested. Keep the swarm alive for subsequent ranges. Drop a range or call `cancel()` to stop it. The optional `tokio` feature adds `AsyncRead`.
 
-## Test playback locally
+## C and C++
+
+Extract the platform archive used by Go. Include [seikai_stream.h](native/include/seikai_stream.h) from `include/` and link `lib/libseikai_stream.a`. On Linux link `-ldl -lm -lpthread` after the archive.
+
+Use `sk_open`, supply peers, then call `sk_wait` for metadata. Create each range with `sk_request`. A positive `sk_read` result is a byte count, zero is EOF and negative values are errors. Interrupt blocking calls with `sk_cancel` or `sk_stop`. Wait for all callers to finish before freeing each handle once.
+
+## Apple
+
+Add `https://github.com/Cufee/seikai-stream.git` to Swift Package Manager at version `0.2.0` and select the `SeikaiStream` product. Swift 6.2 or later is required. Minimum deployment targets are iOS 15, macOS 11 and tvOS 15.
+
+```swift
+import AVFoundation
+import SeikaiStream
+
+let swarm = try SeikaiSwarm(.torrent(torrentData), policy: .direct)
+try swarm.addPeer(endpoint)
+let metadata = try swarm.waitForMetadata(timeoutMilliseconds: 15_000)
+let source = try SeikaiAVAsset(swarm: swarm, file: metadata.files[fileIndex])
+let item = AVPlayerItem(asset: source.asset)
+```
+
+Wait for metadata off the main thread. Select a valid non-padding file and retain `source` until the player releases the item. Call `source.stop()` to cancel its ranges. The AVFoundation adapter accepts self-contained MP4 and MOV files with supported codecs. Other players can read ranges directly.
+
+## Android
+
+Use Android API 26 or later. The AARs include `arm64-v8a` and `x86_64`. Add the Internet permission for networking. Choose **one** AAR from the release.
+
+- `SeikaiStream.aar` provides `dev.seikai.stream.Swarm` and byte ranges.
+- `SeikaiStream-media3.aar` also provides a Media3 data source. Supply the Media3 dependencies in the application.
+
+```kotlin
+dependencies {
+    implementation(files("libs/SeikaiStream-media3.aar"))
+    implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.media3:media3-datasource:1.11.1")
+}
+```
+
+```java
+Swarm swarm = Swarm.open(torrentData, null, 0, Swarm.Policy.DIRECT);
+swarm.addPeer(endpoint);
+Swarm.Metadata metadata = swarm.metadata(15_000);
+SwarmDataSource.Factory data = new SwarmDataSource.Factory(swarm, fileIndex);
+ProgressiveMediaSource.Factory media = new ProgressiveMediaSource.Factory(data);
+```
+
+Run blocking calls on a worker thread. Use the selected file's index and a distinct MediaItem URI per file. The URI identifies the transfer. It cannot select a peer or change the file. Release the player before closing the swarm.
+
+## Peer discovery and routing
+
+The native core connects only to peers supplied by the caller. Parsing a magnet or torrent never starts discovery. Treat filenames, trackers and peer hints as untrusted input.
+
+- **Direct connections** accept approved literal IP endpoints. A VPN is optional.
+- **Attached connections** use `AttachedOnly` and caller-routed streams. Route DNS, trackers, DHT and peer sockets consistently. Suspend with `Online(false)` before changing routes. Resume with `Online(true)` and supply new connections.
+- **Go discovery** on Unix supports [tracker announces](native/tracker), [DHT and candidate admission](native/discovery), and [µTP and MSE adapters](native/transport). Give `discovery.Connect` an address filter in `Allow` and a peer dialer in `PeerDial` or `Dial`. Tracker announces require `Dial`, transfer counters and a real `Announce.Port`.
+
+Set `KnownPublic: true` only for hashes from a trusted public source. DHT always requires this flag. Contacting multiple trackers before metadata arrives also requires it. For a private torrent use only the authorized tracker and its peers.
+
+An attached connection still has to complete the BitTorrent handshake. `Stats.ReadyPeers` counts unchoked peers. `Stats.CompletePeers` counts peers advertising every piece. A peer can be in either group or both. `NextEvent` provides per-observer cursors over the last 64 milestones. Log event kinds and timings. Keep raw magnets, tracker URLs, file paths and peer addresses out of logs.
+
+## Verification and resource limits
+
+The default native cache is 48 MiB per swarm, including incomplete media. Reserve at least one complete piece for v1 verification. Native v1 reads wait for the piece hash before returning any bytes. For hybrid torrents, `OpenHybrid` and `OpenHybridHash` require a trusted SHA-256 info digest. Authenticated block proofs can release individual 16 KiB blocks. Pure v2 swarms are unsupported.
+
+For content you publish, [seikai-index](native/src/bin/seikai-index.rs) builds a block index from trusted source data. Distribute its SHA-256 pin through an authenticated channel. Missing index pages fall back to piece verification.
+
+`SetPeerLimit` accepts 1–96 peers and enables reclamation of stalled slots under demand. Native media uploads are off by default. To share a byte ceiling and optional rate limit across swarms, create one `NewUploadBudget` and call `SetUploadBudget` before attaching peers. Only verified classic v1 data is offered on existing connections.
+
+## Build and test
+
+Run from a writable checkout. Native builds need Rust 1.85 or later, a C compiler, and `llvm-tools-preview` or `llvm-objcopy` for the Go archive. The checks also require `rustfmt` and `clippy`.
 
 ```sh
 go test -race ./...
+make -C native check
+make -C native check-vpn
+cargo test --manifest-path native/Cargo.toml --release --test pipeline -- --ignored --nocapture
 ```
 
-The tests use temporary files and TCP peers on loopback. They cover magnet resolution, file boundaries, overlapping seeks, stale cache data, slow candidates, timeouts and blocked writes.
+The VPN tests use ephemeral local WireGuard devices. The [request-window benchmark](native/tests/pipeline.rs) uses rate-limited loopback peers. [Decoder tests](testdata/playback.sh) use locally generated clips and require FFmpeg development libraries.
 
-For a decoded-video check, use a C compiler and an FFmpeg installation with libx264, shared libraries and development headers. Set `FFMPEG_ROOT` to the prefix containing `bin`, `include` and `lib`. After the Go dependencies are cached, run from the repository root:
+See the [native build targets](native/Makefile) for Apple and Android. For a local Swift package, build the XCFramework with `make -C native apple` and add the `native/` directory. Set `TVOS=1` to include tvOS with nightly Rust and `rust-src`. Set `UNIVERSAL=1` to include x86‑64 on supported targets.
 
-```sh
-sh testdata/playback.sh -run 'TestPlayback/mp4/256'
-sh testdata/playback.sh  # full MP4 and MKV matrix
-```
+Android builds use JDK 21 and the Android NDK. Set `ANDROID_NDK_HOME` and run `make -C native android` or `make -C native android-media3`. The latter builds both AARs and runs a Media3 read test.
 
-The script generates a 72-second H.264/AAC pattern at 24 fps. Each run uses a fresh cache and a local seeder with 128 KiB pieces at 144, 256 or 2048 KiB/s. The decoder checks timestamps and pixel checksums for 170 video frames against the original file, including jumps to 55, 16 and 43 seconds. The `scrub` case abandons two ranges 100 ms apart before jumping back to the start.
-
-`second_ms` measures time from preparation through **24 consecutive decoded frames**. `server_write_ms` measures the first HTTP body write. `modeled_stall_ms` estimates extra wait over six seconds if presentation starts when the first second is ready. The scrub timings start at the final jump. These are headless video measurements, excluding peer discovery, audio playback and display latency.
+To prepare release archives, remap local build and registry paths with Rust's `--remap-path-prefix`. Run [bundle.py](native/bundle.py) with Python 3 and the desired targets, such as `python3 native/bundle.py linux_arm64 darwin_arm64`. It checks for local paths and adds dependency notices from Cargo, the Rust toolchain and, for Android, the NDK. The `apple` and `android` targets require universal builds with all platform variants.
 
 ## License
 
-[MIT](LICENSE) covers this project's code. Dependencies keep their own licenses. The [torrent fork](https://github.com/5rahim/torrent/tree/v0.1.6) and several related packages use [MPL 2.0](https://github.com/5rahim/torrent/blob/v0.1.6/LICENSE). If you distribute binaries, preserve applicable notices and tell recipients where to obtain the corresponding MPL-covered source, including changes to covered files.
-
-Check the dependency set for your build. The CGO-enabled build can include `github.com/go-llsqlite/adapter`, whose pinned module has no top-level license file. Verify its terms before redistributing or use `CGO_ENABLED=0` on Linux to exclude it. The optional decoder test uses your local FFmpeg build under its own terms. The library ships no media or binaries.
+[MIT](LICENSE) covers Seikai Stream. Third-party components retain their own licenses. Binary packages include dependency notices. The optional Go torrent engine uses [anacrolix/torrent](https://github.com/anacrolix/torrent/blob/v1.66.2/LICENSE) under MPL 2.0.

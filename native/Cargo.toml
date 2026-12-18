@@ -1,0 +1,31 @@
+[package]
+name = "seikai-stream"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Verified, seekable BitTorrent reads from caller-selected peers"
+license = "MIT"
+repository = "https://github.com/Cufee/seikai-stream"
+readme = "../README.md"
+keywords = ["bittorrent", "streaming", "torrent", "async"]
+categories = ["network-programming", "multimedia"]
+include = ["/src/**", "/include/**", "/tests/**", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+sha1 = "0.10.6"
+sha2 = "0.10.9"
+getrandom = "0.2.17"
+mio = { version = "1.2.0", default-features = false, features = ["net", "os-poll"] }
+libc = "0.2"
+tokio = { version = "1", default-features = false, optional = true }
+
+[profile.dev]
+debug = 1
+incremental = false
+
+[profile.release]
+debug = false
+codegen-units = 1

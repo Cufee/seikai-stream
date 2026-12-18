@@ -1,0 +1,4 @@
+module CSeikaiStream {
+    header "seikai_stream.h"
+    export *
+}

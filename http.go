@@ -15,19 +15,22 @@ import (
 // Wrappers around network writers must support ResponseController write
 // deadlines (or Unwrap) and propagate http.ErrAbortHandler.
 func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.serve(nil, w, r)
+	s.serve(r.Context(), false, w, r)
 }
 
-// ServePlayback is like ServeHTTP, but uses gaps between consecutive GETs
-// to fetch up to 8 MiB more for active playback. The caller must authorize
-// each request and cancel its context on revoke. Pass the longer-lived lease
-// context to bound work after a successful response; the request deadline
-// also applies, but normal HTTP completion does not revoke the lease.
+// ServePlayback reads ahead up to 8 MiB between consecutive GETs.
+// Authorize each request and cancel its context when access ends.
+// The lease bounds work after a successful response. The request deadline
+// also applies. A nil lease disables read-ahead.
 func (s *Session) ServePlayback(lease context.Context, w http.ResponseWriter, r *http.Request) {
-	s.serve(lease, w, r)
+	if lease == nil {
+		s.ServeHTTP(w, r)
+		return
+	}
+	s.serve(lease, true, w, r)
 }
 
-func (s *Session) serve(lease context.Context, w http.ResponseWriter, r *http.Request) {
+func (s *Session) serve(lease context.Context, readAhead bool, w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -43,7 +46,7 @@ func (s *Session) serve(lease context.Context, w http.ResponseWriter, r *http.Re
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if s.ctx.Err() != nil || (lease != nil && lease.Err() != nil) {
+	if s.ctx.Err() != nil || (readAhead && lease.Err() != nil) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -66,11 +69,11 @@ func (s *Session) serve(lease context.Context, w http.ResponseWriter, r *http.Re
 		out.partial = true
 	}
 	var complete func()
-	if lease != nil {
+	if readAhead {
 		deadline, _ := r.Context().Deadline()
 		complete = s.beginRange(lease, deadline, out.start, out.length)
 	}
-	err := s.read(r.Context(), out.start, out.length, out.write)
+	err := s.read(r.Context(), out.start, out.length, play, out.write)
 	if err == nil {
 		if complete != nil && r.Context().Err() == nil {
 			complete()

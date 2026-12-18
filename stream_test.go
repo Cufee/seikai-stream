@@ -1,3 +1,5 @@
+//go:build !seikai_native || !cgo || seikai_compare
+
 package stream_test
 
 import (
@@ -23,30 +25,9 @@ import (
 )
 
 func batch(t *testing.T) (string, stream.Source, []byte) {
-	dir := filepath.Join(t.TempDir(), "batch")
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	data := make([]byte, (1<<20)+391)
-	for i := range data {
-		data[i] = byte(i*37 + i/523)
-	}
-	for name, b := range map[string][]byte{"a": bytes.Repeat([]byte{71}, 713), "b.MKV": data, "c": bytes.Repeat([]byte{21}, 4096)} {
-		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return dir, stream.Source{Spec: peers.Spec(t, dir, 64<<10), Index: 1}, data
-}
-
-func request(ctx context.Context, s *stream.Session, method, span string) *httptest.ResponseRecorder {
-	w := httptest.NewRecorder()
-	r := httptest.NewRequestWithContext(ctx, method, "/media", nil)
-	if span != "" {
-		r.Header.Set("Range", span)
-	}
-	s.ServeHTTP(w, r)
-	return w
+	t.Helper()
+	dir, spec, data := batchSpec(t)
+	return dir, stream.Source{Spec: spec, Index: batchFileIndex}, data
 }
 
 func TestMagnetBatchRangesAndAdoption(t *testing.T) {
@@ -57,7 +38,7 @@ func TestMagnetBatchRangesAndAdoption(t *testing.T) {
 		t.Fatal(err)
 	}
 	magnet.PeerAddrs = []string{seed}
-	c := peers.Client(t, t.TempDir(), false, true, 0)
+	c := peers.Client(t, t.TempDir(), false, 0)
 	e := stream.New(c, 2*time.Second)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -114,7 +95,7 @@ func TestMagnetBatchRangesAndAdoption(t *testing.T) {
 
 func TestCancelOnlyAbandonedDemand(t *testing.T) {
 	_, src, _ := batch(t)
-	c := peers.Client(t, t.TempDir(), false, true, 0)
+	c := peers.Client(t, t.TempDir(), false, 0)
 	s, err := stream.New(c, 0).Open(t.Context(), src)
 	if err != nil {
 		t.Fatal(err)
@@ -156,7 +137,7 @@ func (w pausedResponse) Write(p []byte) (int, error) {
 
 func TestPlaybackReadAheadFollowsLatestAuthorizedRange(t *testing.T) {
 	dir, src, _ := batch(t)
-	c := peers.Client(t, t.TempDir(), false, true, 0)
+	c := peers.Client(t, t.TempDir(), false, 0)
 	s, err := stream.New(c, 0).Open(t.Context(), src)
 	if err != nil {
 		t.Fatal(err)
@@ -229,7 +210,7 @@ func TestPlaybackReadAheadFollowsLatestAuthorizedRange(t *testing.T) {
 
 func TestIdleTimeoutBeforeAndAfterHeaders(t *testing.T) {
 	dir, src, data := batch(t)
-	c := peers.Client(t, t.TempDir(), false, true, 0)
+	c := peers.Client(t, t.TempDir(), false, 0)
 	s, err := stream.New(c, 200*time.Millisecond).Open(t.Context(), src)
 	if err != nil {
 		t.Fatal(err)
@@ -281,7 +262,7 @@ func TestPrepareRejectsStaleCacheAndReleasesSlowCandidate(t *testing.T) {
 		}
 		ranked = append(ranked, stream.Source{Spec: spec})
 	}
-	c := peers.Client(t, cache, false, true, 0)
+	c := peers.Client(t, cache, false, 0)
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	s, err := stream.New(c, 0).Prepare(ctx, ranked)
@@ -316,7 +297,7 @@ func (w stalledWriter) SetWriteDeadline(time.Time) error {
 func TestLeaseLossInterruptsBackpressure(t *testing.T) {
 	dir, src, _ := batch(t)
 	src.Spec.PeerAddrs = []string{peers.Seed(t, dir, src.Spec, 0)}
-	c := peers.Client(t, t.TempDir(), false, true, 0)
+	c := peers.Client(t, t.TempDir(), false, 0)
 	e := stream.New(c, time.Second)
 	play, err := e.Open(t.Context(), src)
 	if err != nil {

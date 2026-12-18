@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Headless libav player for the generated 24 fps clip. Decode through one
 // demuxer, seeking it in place. No audio device, display or app services.
 #include <stdio.h>
@@ -29,8 +31,10 @@ int main(int argc, char **argv) {
     check(avcodec_open2(codec, decoder, NULL));
     AVPacket *packet = av_packet_alloc();
     AVFrame *frame = av_frame_alloc();
-    const int seconds[] = {0, 55, 16, 43};
-    const int counts[] = {144, 1, 1, 24};
+    const int short_seeks[] = {0, 55, 16, 43};
+    const int far_seeks[] = {0, 265, 92, 181};
+    const int *seconds = getenv("PLAYBACK_FAR") ? far_seeks : short_seeks;
+    const int counts[] = {getenv("PLAYBACK_MINUTE") ? 60 * 24 : 6 * 24, 1, 1, 24};
     AVRational tick = {1, 24};
     for (int pass = 0; pass < 4; pass++) {
         int target = seconds[pass] * 24;
